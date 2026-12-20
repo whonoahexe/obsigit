@@ -1,0 +1,17 @@
+{
+  "name": "obsigit-plugin",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && node esbuild.config.mjs",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "node-diff3": "3.1.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12",
+    "obsidian": "1.10.3",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,13 @@
+name = "vault-sync"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+account_id = "024e18c0517d4b5a63684f65f0ec613b"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "VAULT"
+class_name = "Vault"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Vault"]

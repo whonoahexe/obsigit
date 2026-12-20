@@ -1,0 +1,9 @@
+{
+  "id": "vault-sync",
+  "name": "Obsigit",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Syncs this vault through your own Cloudflare Worker, merging edits instead of making conflict copies.",
+  "author": "Noah",
+  "isDesktopOnly": false
+}
