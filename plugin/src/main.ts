@@ -1,9 +1,24 @@
-import { App, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, debounce, normalizePath, requestUrl } from "obsidian";
-import { type Http, type Local, type LocalFile, type SyncResult, type SyncState, SyncEngine, isText } from "./engine.ts";
+import { App, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, debounce, normalizePath, requestUrl } from "obsidian";
+import {
+  DEFAULT_VAULT,
+  type Http,
+  type Local,
+  type LocalFile,
+  type SyncResult,
+  type SyncState,
+  SyncEngine,
+  fetchChanges,
+  isText,
+} from "./engine.ts";
 
-interface Settings {
+interface Connection {
   serverUrl: string;
   token: string;
+  /** Which vault on the server; one server can hold several. */
+  vault: string;
+}
+
+interface Settings extends Connection {
   intervalSeconds: number;
 }
 
@@ -12,9 +27,40 @@ interface Data {
   state: SyncState;
 }
 
-const DEFAULTS: Settings = { serverUrl: "", token: "", intervalSeconds: 30 };
+const DEFAULTS: Settings = { serverUrl: "", token: "", vault: DEFAULT_VAULT, intervalSeconds: 30 };
 
-const enc = new TextEncoder();
+/** obsidian://obsigit?server=…&token=…&vault=… fills in the settings on another device. */
+const LINK_ACTION = "obsigit";
+
+const setupLink = (c: Connection) =>
+  `obsidian://${LINK_ACTION}?server=${encodeURIComponent(c.serverUrl)}&token=${encodeURIComponent(c.token)}&vault=${encodeURIComponent(c.vault)}`;
+
+function randomToken(): string {
+  return [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Tidies what was typed or pasted; throws with a readable message if it can't work. */
+function cleanConnection(c: Connection): Connection {
+  const token = c.token.trim();
+  const vault = c.vault.trim().toLowerCase() || DEFAULT_VAULT;
+  let serverUrl = c.serverUrl.trim();
+  if (!serverUrl) throw new Error("enter the server URL");
+  if (!token) throw new Error("enter the token");
+  if (vault.length > 100) throw new Error("the vault name is too long");
+  if (!/^[a-z]+:\/\//i.test(serverUrl)) serverUrl = `https://${serverUrl}`;
+  let url: URL;
+  try {
+    url = new URL(serverUrl);
+  } catch {
+    throw new Error("that is not a valid server URL");
+  }
+  const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(local && url.protocol === "http:")) {
+    throw new Error("the server URL must start with https://");
+  }
+  return { serverUrl: (url.origin + url.pathname).replace(/\/+$/, ""), token, vault };
+}
+
 const dec = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function sameBytes(a: ArrayBuffer, b: ArrayBuffer): boolean {
@@ -97,12 +143,50 @@ class VaultLocal implements Local {
   }
 }
 
+class ConfirmModal extends Modal {
+  private lines: string[];
+  private action: string;
+  private done: (ok: boolean) => void;
+  private ok = false;
+
+  constructor(app: App, title: string, lines: string[], action: string, done: (ok: boolean) => void) {
+    super(app);
+    this.titleEl.setText(title);
+    this.lines = lines;
+    this.action = action;
+    this.done = done;
+  }
+
+  onOpen() {
+    for (const text of this.lines) this.contentEl.createEl("p", { text });
+    new Setting(this.contentEl)
+      .addButton((b) => b.setButtonText("Cancel").onClick(() => this.close()))
+      .addButton((b) =>
+        b
+          .setButtonText(this.action)
+          .setCta()
+          .onClick(() => {
+            this.ok = true;
+            this.close();
+          }),
+      );
+  }
+
+  onClose() {
+    this.done(this.ok);
+  }
+}
+
 export default class ObsigitPlugin extends Plugin {
   data!: Data;
   status!: HTMLElement;
+  /** Last status in words. Mobile has no status bar, so the settings tab shows this. */
+  statusText = "";
+  onStatus: (() => void) | null = null;
   running = false;
   again = false;
   lastError = "";
+  lastTooLarge = "";
   timer: number | null = null;
 
   async onload() {
@@ -119,6 +203,7 @@ export default class ObsigitPlugin extends Plugin {
 
     this.addSettingTab(new SettingsTab(this.app, this));
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => this.syncNow() });
+    this.registerObsidianProtocolHandler(LINK_ACTION, (p) => void this.connectFromLink(p));
 
     this.app.workspace.onLayoutReady(() => {
       const soon = debounce(() => this.syncNow(), 3000, true);
@@ -144,14 +229,81 @@ export default class ObsigitPlugin extends Plugin {
   setStatus(text: string, tooltip = "") {
     this.status.setText(`Sync: ${text}`);
     this.status.setAttribute("aria-label", tooltip || "Click to sync now");
+    this.statusText = tooltip || text;
+    this.onStatus?.();
   }
 
-  http(): Http {
-    const { serverUrl, token } = this.data.settings;
-    const root = serverUrl.replace(/\/+$/, "");
+  confirm(title: string, lines: string[], action: string): Promise<boolean> {
+    return new Promise((resolve) => new ConfirmModal(this.app, title, lines, action, resolve).open());
+  }
+
+  // Any web page can open an obsidian:// link, and connecting uploads the vault, so always ask.
+  async connectFromLink(p: Record<string, string>) {
+    let c: Connection;
+    try {
+      c = cleanConnection({ serverUrl: p.server ?? "", token: p.token ?? "", vault: p.vault ?? "" });
+    } catch (e) {
+      new Notice(`Obsigit setup link: ${e instanceof Error ? e.message : String(e)}`, 10000);
+      return;
+    }
+    const ok = await this.confirm(
+      "Connect this vault to Obsigit?",
+      [
+        `Everything in "${this.app.vault.getName()}" will be uploaded to and kept in sync with:`,
+        `${c.serverUrl} (vault "${c.vault}")`,
+        "Only continue if this is your own server.",
+      ],
+      "Connect",
+    );
+    if (ok) await this.connect(c);
+  }
+
+  /** Checks that the connection works, then saves it and starts syncing. Returns whether it did. */
+  async connect(input: Connection): Promise<boolean> {
+    try {
+      const c = cleanConnection(input);
+      const { settings, state } = this.data;
+      const head = await fetchChanges(this.http(c), c.vault, 0);
+      const onServer = head.changes.filter((f) => f.hash !== null).length;
+      const here = this.app.vault.getFiles().length;
+      const same =
+        head.id && state.vaultId
+          ? head.id === state.vaultId
+          : state.lastSeq > 0 && c.serverUrl === settings.serverUrl && c.vault === settings.vault;
+
+      if (!same && onServer > 0 && here > 0) {
+        const ok = await this.confirm(
+          "Merge with the vault on the server?",
+          [
+            `"${c.vault}" on the server already has ${onServer} file(s), and this vault has ${here}. Both will end up with all of them.`,
+            "Continue if they are copies of the same vault. If not, cancel and use a different vault name.",
+          ],
+          "Merge",
+        );
+        if (!ok) return false;
+      }
+
+      // A new object, so a pass still running against the old server can't touch the new state.
+      if (!same) this.data.state = { lastSeq: 0, files: {} };
+      Object.assign(settings, c);
+      await this.saveData(this.data);
+      new Notice(
+        onServer > 0
+          ? `Obsigit: connected to "${c.vault}" (${onServer} file(s) on the server).`
+          : `Obsigit: connected. "${c.vault}" is new on the server, uploading this vault.`,
+      );
+      void this.syncNow();
+      return true;
+    } catch (e) {
+      new Notice(`Obsigit could not connect: ${e instanceof Error ? e.message : String(e)}`, 10000);
+      return false;
+    }
+  }
+
+  http({ serverUrl, token }: Connection): Http {
     return async (method, path, body) => {
       const res = await requestUrl({
-        url: root + path,
+        url: serverUrl.replace(/\/+$/, "") + path,
         method,
         body,
         headers: { Authorization: `Bearer ${token}` },
@@ -169,9 +321,9 @@ export default class ObsigitPlugin extends Plugin {
   }
 
   async syncNow(): Promise<void> {
-    const { serverUrl, token } = this.data.settings;
-    if (!serverUrl || !token) {
-      this.setStatus("not set up", "Set the server URL and token in Settings → Obsigit");
+    const { settings } = this.data;
+    if (!settings.serverUrl || !settings.token) {
+      this.setStatus("not set up", "Not connected yet. Set the server URL and token in Settings → Obsigit");
       return;
     }
     if (this.running) {
@@ -183,7 +335,7 @@ export default class ObsigitPlugin extends Plugin {
     try {
       do {
         this.again = false;
-        const engine = new SyncEngine(new VaultLocal(this.app), this.http(), this.data.state);
+        const engine = new SyncEngine(new VaultLocal(this.app), this.http(settings), this.data.state, settings.vault);
         let result: SyncResult;
         try {
           result = await engine.sync();
@@ -211,6 +363,11 @@ export default class ObsigitPlugin extends Plugin {
         15000,
       );
     }
+    const tooLarge = r.tooLarge.join(", ");
+    if (tooLarge && tooLarge !== this.lastTooLarge) {
+      new Notice(`Obsigit can't sync files over 32 MB, so these stay on this device only: ${tooLarge}`, 15000);
+    }
+    this.lastTooLarge = tooLarge;
     if (r.errors.length) {
       const msg = r.errors.map((e) => `${e.path}: ${e.error}`).join("\n");
       this.setStatus("error ⚠", msg);
@@ -235,29 +392,78 @@ class SettingsTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     const s = this.plugin.data.settings;
-    const save = () => this.plugin.saveData(this.plugin.data);
+    // Applied together by Connect. Saving on every keystroke could sync to a half-typed vault name.
+    const draft: Connection = { serverUrl: s.serverUrl, token: s.token, vault: s.vault };
     containerEl.empty();
 
     new Setting(containerEl)
-      .setName("Server URL")
-      .setDesc("Your Obsigit Worker, e.g. https://vault-sync.<you>.workers.dev")
-      .addText((t) =>
-        t.setValue(s.serverUrl).onChange(async (v) => {
-          s.serverUrl = v.trim();
-          await save();
+      .setName("Token")
+      .setDesc("The password for your server. Generate one, then paste it as SYNC_TOKEN when you deploy the server.")
+      .addText((t) => {
+        t.inputEl.type = "password";
+        t.setValue(s.token).onChange((v) => (draft.token = v));
+        return t;
+      })
+      .addButton((b) =>
+        b.setButtonText("Generate and copy").onClick(async () => {
+          if (s.serverUrl) {
+            const ok = await this.plugin.confirm(
+              "Replace the token?",
+              ["You will have to change SYNC_TOKEN on the server too, and reconnect every device."],
+              "Generate",
+            );
+            if (!ok) return;
+          }
+          draft.token = randomToken();
+          if (!s.serverUrl) {
+            // Keep it if settings are closed while deploying: Cloudflare never shows a secret again.
+            s.token = draft.token;
+            await this.plugin.saveData(this.plugin.data);
+          }
+          containerEl.querySelector<HTMLInputElement>("input[type=password]")!.value = draft.token;
+          await navigator.clipboard.writeText(draft.token);
+          new Notice("Token copied. Use it as SYNC_TOKEN on the server.");
         }),
       );
 
     new Setting(containerEl)
-      .setName("Token")
-      .setDesc("The SYNC_TOKEN secret set on the Worker.")
-      .addText((t) => {
-        t.inputEl.type = "password";
-        t.setValue(s.token).onChange(async (v) => {
-          s.token = v.trim();
-          await save();
-        });
-      });
+      .setName("Server URL")
+      .setDesc("Your Obsigit server, e.g. https://obsigit.<you>.workers.dev")
+      .addText((t) => t.setValue(s.serverUrl).onChange((v) => (draft.serverUrl = v)));
+
+    new Setting(containerEl)
+      .setName("Vault name")
+      .setDesc("Use the same name on every device that shares this vault, and a different one for each other vault.")
+      .addText((t) => t.setValue(s.vault).onChange((v) => (draft.vault = v)));
+
+    new Setting(containerEl)
+      .setName("Connect")
+      .setDesc("Checks the settings above, saves them and starts syncing.")
+      .addButton((b) =>
+        b
+          .setButtonText("Connect")
+          .setCta()
+          .onClick(async () => {
+            b.setDisabled(true);
+            const ok = await this.plugin.connect(draft);
+            b.setDisabled(false);
+            if (ok) this.display();
+          }),
+      );
+
+    if (s.serverUrl && s.token) {
+      new Setting(containerEl)
+        .setName("Set up another device")
+        .setDesc(
+          "Install Obsigit there, then open this link on it. The link contains your token, so send it only to yourself.",
+        )
+        .addButton((b) =>
+          b.setButtonText("Copy setup link").onClick(async () => {
+            await navigator.clipboard.writeText(setupLink(s));
+            new Notice("Setup link copied.");
+          }),
+        );
+    }
 
     new Setting(containerEl)
       .setName("Sync every (seconds)")
@@ -267,15 +473,23 @@ class SettingsTab extends PluginSettingTab {
           const n = Number(v);
           if (Number.isFinite(n) && n >= 10) {
             s.intervalSeconds = n;
-            await save();
+            await this.plugin.saveData(this.plugin.data);
             this.plugin.resetInterval();
           }
         }),
       );
 
-    new Setting(containerEl)
+    const sync = new Setting(containerEl)
       .setName("Sync now")
-      .setDesc(`Tracking ${Object.keys(this.plugin.data.state.files).length} files, server change #${this.plugin.data.state.lastSeq}.`)
       .addButton((b) => b.setButtonText("Sync now").onClick(() => this.plugin.syncNow()));
+    const showStatus = () =>
+      sync.setDesc(`Status: ${this.plugin.statusText} (${Object.keys(this.plugin.data.state.files).length} files tracked)`);
+    this.plugin.onStatus = showStatus;
+    showStatus();
+  }
+
+  hide(): void {
+    this.plugin.onStatus = null;
+    super.hide();
   }
 }

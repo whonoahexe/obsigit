@@ -1,13 +1,56 @@
-// Two simulated devices syncing through a real Worker (`wrangler dev` on SYNC_URL).
-// Run: SYNC_URL=http://localhost:8789 SYNC_TOKEN=test-token node --test test/
-import { test } from "node:test";
+// Two simulated devices syncing through a real Worker. Starts `wrangler dev` from ../server with an
+// empty database, unless SYNC_URL (and SYNC_TOKEN) point at a server that is already running.
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { type Http, type Local, type LocalFile, type SyncState, SyncEngine, toBuffer } from "../src/engine.ts";
+import { type ChildProcess, spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type Http,
+  type Local,
+  type LocalFile,
+  MAX_FILE_BYTES,
+  type SyncState,
+  SyncEngine,
+  fetchChanges,
+  toBuffer,
+} from "../src/engine.ts";
 import { merge3 } from "../src/merge.ts";
 
 const URL_ = process.env.SYNC_URL ?? "http://localhost:8789";
 const TOKEN = process.env.SYNC_TOKEN ?? "test-token";
 const dec = new TextDecoder();
+
+let server: ChildProcess | undefined;
+let dbDir: string | undefined;
+
+before(async () => {
+  if (process.env.SYNC_URL) return;
+  dbDir = mkdtempSync(join(tmpdir(), "obsigit-test-"));
+  const cwd = join(import.meta.dirname, "../../server");
+  server = spawn(
+    join(cwd, "node_modules/.bin/wrangler"),
+    ["dev", "--port", "8789", "--persist-to", dbDir, "--var", `SYNC_TOKEN:${TOKEN}`],
+    { cwd, stdio: "ignore" },
+  );
+  server.on("error", () => {});
+  for (let i = 0; i < 120; i++) {
+    if (server.exitCode !== null) break;
+    if (await fetch(URL_).then((r) => r.ok, () => false)) return;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error("the test server did not start; run `npm ci` in server/ and check that port 8789 is free");
+});
+
+after(async () => {
+  if (server && server.exitCode === null) {
+    const exited = new Promise((r) => server!.once("exit", r));
+    server.kill();
+    await exited;
+  }
+  if (dbDir) rmSync(dbDir, { recursive: true, force: true });
+});
 
 const http: Http = async (method, path, body) => {
   const res = await fetch(URL_ + path, {
@@ -68,8 +111,12 @@ class MemLocal implements Local {
 class Device {
   local = new MemLocal();
   state: SyncState = { lastSeq: 0, files: {} };
+  vault: string | undefined;
+  constructor(vault?: string) {
+    this.vault = vault;
+  }
   sync() {
-    return new SyncEngine(this.local, http, this.state).sync();
+    return new SyncEngine(this.local, http, this.state, this.vault).sync();
   }
 }
 
@@ -90,6 +137,14 @@ test("merge3: same line changed differently gets inline markers", () => {
   const r = merge3("x = 1\n", "x = 0\n", "x = 2\n");
   assert.equal(r.conflict, true);
   assert.match(r.text, /<<<<<<< this device\nx = 1\n=======\nx = 2\n>>>>>>> other device/);
+});
+
+test("merge3 without a base: shared lines appear once, only differing lines get markers", () => {
+  assert.deepEqual(merge3("# T\na\nb\n", null, "# T\na\nb\nc\n"), { text: "# T\na\nb\nc\n", conflict: false });
+  assert.deepEqual(merge3("# T\nmine\nz\n", null, "# T\ntheirs\nz\n"), {
+    text: "# T\n<<<<<<< this device\nmine\n=======\ntheirs\n>>>>>>> other device\nz\n",
+    conflict: true,
+  });
 });
 
 test("new files and edits reach the other device", async () => {
@@ -245,4 +300,67 @@ test("attachments larger than one storage chunk round-trip intact", async () => 
   const got = new Uint8Array(b.local.files.get(`${p}/big.jpg`)!.data);
   assert.equal(got.length, big.length);
   assert.ok(got.every((v, i) => v === big[i]));
+});
+
+test("vault names keep vaults apart", async () => {
+  const work = new Device(`${ns()}-work`);
+  const home = new Device(`${ns()}-häuslich & co`);
+  work.local.set("Note.md", "work\n");
+  home.local.set("Note.md", "home\n");
+  await work.sync();
+  await home.sync();
+  await work.sync();
+  assert.equal(work.local.get("Note.md"), "work\n");
+  assert.equal(home.local.get("Note.md"), "home\n");
+
+  const second = new Device(home.vault);
+  await second.sync();
+  assert.deepEqual([...second.local.files.keys()], ["Note.md"]);
+  assert.equal(second.local.get("Note.md"), "home\n");
+});
+
+test("a synced device pointed at an empty vault uploads everything and deletes nothing", async () => {
+  const d = new Device(ns());
+  d.local.set("a.md", "a\n");
+  d.local.set("b.md", "b\n");
+  await d.sync();
+
+  d.vault = ns();
+  const r = await d.sync();
+  assert.deepEqual(r.pushed, ["a.md", "b.md"]);
+  assert.equal(d.local.files.size, 2);
+
+  const other = new Device(d.vault);
+  await other.sync();
+  assert.equal(other.local.get("a.md"), "a\n");
+});
+
+test("files over the size limit are skipped, and growing past it is not a delete", async () => {
+  const a = new Device(ns());
+  const b = new Device(a.vault);
+  a.local.set("clip.mp4", "small");
+  await a.sync();
+  await b.sync();
+
+  a.local.files.set("clip.mp4", { data: new ArrayBuffer(MAX_FILE_BYTES + 1), mtime: 99 });
+  const r = await a.sync();
+  assert.deepEqual([r.tooLarge, r.pushed, r.errors], [["clip.mp4"], [], []]);
+  await b.sync();
+  assert.equal(b.local.get("clip.mp4"), "small");
+});
+
+test("a file at the size limit still syncs", async () => {
+  const a = new Device(ns());
+  const b = new Device(a.vault);
+  a.local.files.set("max.mp4", { data: new ArrayBuffer(MAX_FILE_BYTES), mtime: 1 });
+  const r = await a.sync();
+  assert.deepEqual(r.errors, []);
+  await b.sync();
+  assert.equal(b.local.files.get("max.mp4")?.data.byteLength, MAX_FILE_BYTES);
+});
+
+test("servers without vault names are refused for anything but the default vault", async () => {
+  const old: Http = async () => ({ status: 200, json: { seq: 0, changes: [] }, arrayBuffer: new ArrayBuffer(0) });
+  await fetchChanges(old, "vault", 0);
+  await assert.rejects(fetchChanges(old, "work", 0), /too old/);
 });

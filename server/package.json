@@ -1,6 +1,7 @@
 {
   "name": "obsigit-server",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "deploy": "wrangler deploy",
@@ -10,6 +11,13 @@
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261117.1",
     "typescript": "5.9.3",
-    "wrangler": "4.164.0"
+    "wrangler": "4.177.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "SYNC_TOKEN": {
+        "description": "The password your devices use to sync. In Obsidian, open Settings → Obsigit and click **Generate and copy**, then paste it here. Or run `openssl rand -hex 32`."
+      }
+    }
   }
 }

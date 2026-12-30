@@ -1,0 +1,28 @@
+# Push a tag equal to the version in manifest.json (no "v") to publish a release.
+name: Release
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches manifest.json
+        run: test "$(jq -r .version manifest.json)" = "$GITHUB_REF_NAME"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: server
+      - run: npm ci
+        working-directory: plugin
+      - run: npm run build
+        working-directory: plugin
+      - run: npm test
+        working-directory: plugin
+      - run: gh release create "$GITHUB_REF_NAME" --generate-notes plugin/dist/main.js plugin/dist/manifest.json
+        env:
+          GH_TOKEN: ${{ github.token }}

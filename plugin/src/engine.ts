@@ -6,7 +6,8 @@ import { merge3 } from "./merge.ts";
 // Each pass compares local hash, remote hash and base per path:
 //   only local changed  -> push (compare-and-set against base; on 409, treat as both changed)
 //   only remote changed -> download and write
-//   both changed        -> text: three-way merge against the base, write locally, push
+//   both changed        -> text: three-way merge against the base (two-way if there is none), write
+//                          locally, push
 //                          binary: keep both, local copy renamed "<name> (conflict <date>).<ext>"
 // Writes to the vault are guarded: if the file changed since it was read (you were typing), the
 // write is skipped and the path is retried on the next pass, so keystrokes are never overwritten.
@@ -42,6 +43,8 @@ export interface FileState {
 }
 
 export interface SyncState {
+  /** Id of the server-side vault that `lastSeq` and `files` describe. Missing with older servers. */
+  vaultId?: string;
   lastSeq: number;
   files: Record<string, FileState>;
 }
@@ -52,11 +55,41 @@ export interface SyncResult {
   merged: string[];
   conflicts: string[];
   deferred: string[];
+  tooLarge: string[];
   errors: { path: string; error: string }[];
 }
 
 const TEXT_EXT = new Set(["md", "txt", "canvas", "base", "json", "css", "csv", "js", "ts", "html", "svg", "yaml", "yml"]);
 export const isText = (path: string) => TEXT_EXT.has(path.split(".").pop()?.toLowerCase() ?? "");
+
+export const DEFAULT_VAULT = "vault";
+
+/** Larger files are left alone: the server can't take more than 32 MiB in one piece. */
+export const MAX_FILE_BYTES = 32_000_000;
+
+export interface Changes {
+  id?: string;
+  seq: number;
+  changes: { path: string; hash: string | null }[];
+}
+
+const withVault = (path: string, vault: string) =>
+  `${path}${path.includes("?") ? "&" : "?"}vault=${encodeURIComponent(vault)}`;
+
+export async function fetchChanges(http: Http, vault: string, since: number): Promise<Changes> {
+  const res = await http("GET", withVault(`/changes?since=${since}`, vault));
+  if (res.status === 401) throw new Error("the server rejected the token");
+  const body = res.json as (Changes & { vault?: string }) | null;
+  if (res.status >= 500 || res.status === 429) throw new Error(`the server failed (HTTP ${res.status})`);
+  if (res.status !== 200 || typeof body?.seq !== "number" || !Array.isArray(body.changes)) {
+    throw new Error(`this URL is not an Obsigit server (HTTP ${res.status})`);
+  }
+  // Servers from before vault names ignore the parameter and would mix every vault into one.
+  if (vault !== DEFAULT_VAULT && body.vault !== vault) {
+    throw new Error("the server is too old for vault names; redeploy it first");
+  }
+  return body;
+}
 
 const enc = new TextEncoder();
 const dec = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -86,26 +119,39 @@ export class SyncEngine {
   local: Local;
   http: Http;
   state: SyncState;
+  vault: string;
   result!: SyncResult;
 
-  constructor(local: Local, http: Http, state: SyncState) {
+  constructor(local: Local, http: Http, state: SyncState, vault = DEFAULT_VAULT) {
     this.local = local;
     this.http = http;
     this.state = state;
+    this.vault = vault;
   }
 
   async sync(): Promise<SyncResult> {
-    this.result = { pushed: [], pulled: [], merged: [], conflicts: [], deferred: [], errors: [] };
+    this.result = { pushed: [], pulled: [], merged: [], conflicts: [], deferred: [], tooLarge: [], errors: [] };
 
-    const res = await this.http("GET", `/changes?since=${this.state.lastSeq}`);
-    if (res.status !== 200) throw new Error(`changes: HTTP ${res.status} ${JSON.stringify(res.json)}`);
-    const { seq, changes } = res.json as { seq: number; changes: { path: string; hash: string | null }[] };
+    let head = await fetchChanges(this.http, this.vault, this.state.lastSeq);
+    if (this.isOtherVault(head)) {
+      // The bases describe a different server-side vault. Trusting them would make every file look
+      // synced, so nothing would be uploaded. Start over; a first sync never deletes anything.
+      this.state.lastSeq = 0;
+      this.state.files = {};
+      head = await fetchChanges(this.http, this.vault, 0);
+    }
+    if (head.id) this.state.vaultId = head.id;
+    const { seq, changes } = head;
     const remote = new Map<string, string | null>();
     for (const c of changes) remote.set(c.path, c.hash);
 
     const localHash = new Map<string, string>();
     const localStat = new Map<string, LocalFile>();
     for (const f of await this.local.list()) {
+      if (f.size > MAX_FILE_BYTES) {
+        this.result.tooLarge.push(f.path);
+        continue;
+      }
       localStat.set(f.path, f);
       const st = this.state.files[f.path];
       if (st && st.mtime === f.mtime && st.size === f.size) {
@@ -117,6 +163,8 @@ export class SyncEngine {
     }
 
     const paths = new Set([...localHash.keys(), ...remote.keys(), ...Object.keys(this.state.files)]);
+    // Not the same as missing: a tracked file that grew past the limit must not be deleted elsewhere.
+    for (const path of this.result.tooLarge) paths.delete(path);
     let clean = true;
     for (const path of [...paths].sort()) {
       const base = this.state.files[path]?.hash ?? null;
@@ -134,6 +182,12 @@ export class SyncEngine {
     // pass sees them again. Reconciling is idempotent, so replaying is harmless.
     if (clean) this.state.lastSeq = seq;
     return this.result;
+  }
+
+  private isOtherVault(head: Changes): boolean {
+    if (head.id && this.state.vaultId && head.id !== this.state.vaultId) return true;
+    // Same id but behind us: the server was restored from an older copy.
+    return head.seq < this.state.lastSeq;
   }
 
   private async reconcile(path: string, loc: string | null, rem: string | null, stat: LocalFile | undefined, depth: number): Promise<void> {
@@ -179,7 +233,7 @@ export class SyncEngine {
       return;
     }
 
-    const baseText = base ? dec.decode(await this.getBlob(base)) : "";
+    const baseText = base ? dec.decode(await this.getBlob(base)) : null;
     const m = merge3(dec.decode(localData), baseText, dec.decode(remoteData));
     const merged = toBuffer(m.text);
     const mergedHash = await sha256(merged);
@@ -217,7 +271,7 @@ export class SyncEngine {
   }
 
   private async getBlob(hash: string): Promise<ArrayBuffer> {
-    const res = await this.http("GET", `/blob/${hash}`);
+    const res = await this.http("GET", withVault(`/blob/${hash}`, this.vault));
     if (res.status !== 200) throw new Error(`get blob ${hash.slice(0, 8)}: HTTP ${res.status}`);
     if ((await sha256(res.arrayBuffer)) !== hash) throw new Error(`blob ${hash.slice(0, 8)} corrupted in transit`);
     return res.arrayBuffer;
@@ -230,10 +284,10 @@ export class SyncEngine {
     data: ArrayBuffer | null,
   ): Promise<{ ok: true } | { ok: false; current: string | null }> {
     if (hash !== null && data) {
-      const up = await this.http("PUT", `/blob/${hash}`, data);
+      const up = await this.http("PUT", withVault(`/blob/${hash}`, this.vault), data);
       if (up.status !== 200) throw new Error(`upload: HTTP ${up.status} ${JSON.stringify(up.json)}`);
     }
-    const res = await this.http("POST", "/commit", JSON.stringify({ path, base, hash }));
+    const res = await this.http("POST", withVault("/commit", this.vault), JSON.stringify({ path, base, hash }));
     if (res.status === 200) return { ok: true };
     if (res.status === 409) return { ok: false, current: (res.json as { current: string | null }).current };
     throw new Error(`commit: HTTP ${res.status} ${JSON.stringify(res.json)}`);

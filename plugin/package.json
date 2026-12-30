@@ -1,10 +1,11 @@
 {
   "name": "obsigit-plugin",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && node esbuild.config.mjs",
-    "test": "node --test test/"
+    "test": "node --test \"test/*.test.ts\""
   },
   "dependencies": {
     "node-diff3": "3.1.2"

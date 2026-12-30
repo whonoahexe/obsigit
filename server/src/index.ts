@@ -2,7 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 
 // Obsigit server.
 //
-// One Durable Object holds the whole vault:
+// Each vault name gets its own Durable Object, which holds the whole vault:
+//   meta:   a random id for this copy of the vault, so clients notice when they are pointed at another one
 //   files:  path -> current content hash (NULL = deleted), plus a global change sequence number
 //   blobs:  content-addressed file contents (sha256), split into chunks under SQLite's 2 MB value limit
 //
@@ -17,6 +18,11 @@ export interface Env {
 }
 
 const CHUNK = 1_000_000;
+// Calls to a Durable Object are capped at 32 MiB. The plugin skips larger files (MAX_FILE_BYTES there).
+const MAX_BLOB = 32_000_000;
+const DEFAULT_VAULT = "vault";
+// The value in .dev.vars.example. It is public, so a Worker deployed with it must not accept it.
+const PLACEHOLDER_TOKEN = "replace-with-a-long-random-string";
 const HASH_RE = /^[0-9a-f]{64}$/;
 
 export class Vault extends DurableObject<Env> {
@@ -26,25 +32,31 @@ export class Vault extends DurableObject<Env> {
     super(ctx, env);
     this.sql = ctx.storage.sql;
     this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, hash TEXT, seq INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS files_seq ON files (seq);
       CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, size INTEGER NOT NULL, nchunks INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS chunks (hash TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (hash, idx));
     `);
+    if (!this.id()) this.sql.exec("INSERT INTO meta (key, value) VALUES ('id', ?)", crypto.randomUUID());
+  }
+
+  id(): string | undefined {
+    return this.sql.exec<{ value: string }>("SELECT value FROM meta WHERE key = 'id'").toArray()[0]?.value;
   }
 
   head(): number {
     return this.sql.exec<{ s: number | null }>("SELECT MAX(seq) AS s FROM files").one().s ?? 0;
   }
 
-  changes(since: number): { seq: number; changes: { path: string; hash: string | null; seq: number }[] } {
+  changes(since: number): { id: string; seq: number; changes: { path: string; hash: string | null; seq: number }[] } {
     const changes = this.sql
       .exec<{ path: string; hash: string | null; seq: number }>(
         "SELECT path, hash, seq FROM files WHERE seq > ? ORDER BY seq",
         since,
       )
       .toArray();
-    return { seq: this.head(), changes };
+    return { id: this.id()!, seq: this.head(), changes };
   }
 
   hasBlob(hash: string): boolean {
@@ -111,10 +123,13 @@ async function sha256(data: ArrayBuffer): Promise<string> {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const configured = (env: Env) => !!env.SYNC_TOKEN && env.SYNC_TOKEN !== PLACEHOLDER_TOKEN;
+
 function authorized(req: Request, env: Env): boolean {
+  if (!configured(env)) return false;
   const got = new TextEncoder().encode(req.headers.get("Authorization") ?? "");
   const want = new TextEncoder().encode(`Bearer ${env.SYNC_TOKEN}`);
-  if (!env.SYNC_TOKEN || got.byteLength !== want.byteLength) return false;
+  if (got.byteLength !== want.byteLength) return false;
   return crypto.subtle.timingSafeEqual(got, want);
 }
 
@@ -128,20 +143,37 @@ function validPath(p: unknown): p is string {
   );
 }
 
+function validVault(name: string): boolean {
+  return name.length > 0 && name.length <= 100 && name === name.trim();
+}
+
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+
+    // The only page without a token, so you can open the URL after deploying and see that it works.
+    if (req.method === "GET" && url.pathname === "/") {
+      return new Response(
+        configured(env)
+          ? `Obsigit server is running.\n\nServer URL for the plugin settings: ${url.origin}\n`
+          : "Obsigit server is running, but SYNC_TOKEN is not set.\n\nAdd a SYNC_TOKEN secret to this Worker, then reload.\n",
+        { headers: { "content-type": "text/plain; charset=utf-8" } },
+      );
+    }
+
     if (!authorized(req, env)) return json({ error: "unauthorized" }, 401);
 
-    const url = new URL(req.url);
-    const vault = env.VAULT.get(env.VAULT.idFromName("vault"));
+    const name = url.searchParams.get("vault") ?? DEFAULT_VAULT;
+    if (!validVault(name)) return json({ error: "bad vault name" }, 400);
+    const vault = env.VAULT.get(env.VAULT.idFromName(name));
 
     if (req.method === "GET" && url.pathname === "/changes") {
       const since = Number(url.searchParams.get("since") ?? "0");
       if (!Number.isInteger(since) || since < 0) return json({ error: "bad since" }, 400);
-      return json(await vault.changes(since));
+      return json({ vault: name, ...(await vault.changes(since)) });
     }
 
     const blob = url.pathname.match(/^\/blob\/([0-9a-f]{64})$/);
@@ -153,6 +185,7 @@ export default {
     }
     if (blob && req.method === "PUT") {
       const data = await req.arrayBuffer();
+      if (data.byteLength > MAX_BLOB) return json({ error: "file too large" }, 413);
       if ((await sha256(data)) !== blob[1]) return json({ error: "hash mismatch" }, 400);
       await vault.putBlob(blob[1], data);
       return json({ ok: true });
